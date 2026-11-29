@@ -1717,8 +1717,8 @@ function riyazPitchWorklet(){
       const ds=this.ds; let k=(this.pos-2*L+2*this.N)&N1, e=0;
       for(let i=0;i<L;i++){ const a=this.ring[k]; k=(k+1)&N1; const b=this.ring[k]; k=(k+1)&N1; const v=(a+b)*0.5; ds[i]=v; e+=v*v; }
       const rms=Math.sqrt(e/L);
-      const f=rms>0.0015?this.yin(ds,W,tMin,tMax,sr2):0;
-      this.port.postMessage([tEnd-L/sampleRate,f,rms]);
+      this.ap=1; const f=rms>0.0015?this.yin(ds,W,tMin,tMax,sr2):0;
+      this.port.postMessage([tEnd-L/sampleRate,f,rms,this.ap]);
     }
     yin(x,W,tMin,tMax,sr){
       const d=this.d;
@@ -1729,13 +1729,13 @@ function riyazPitchWorklet(){
       for(let t=tMin;t<=tMax;t++){ if(d[t]<0.1){ while(t+1<=tMax&&d[t+1]<d[t]) t++; tau=t; break; } }
       if(tau<0){
         let best=1; for(let t=tMin;t<=tMax;t++) if(d[t]<best) best=d[t];
-        if(best>=0.25) return 0;
+        if(best>=0.35) return 0;
         for(let t=tMin+1;t<tMax;t++) if(d[t]<=d[t-1]&&d[t]<=d[t+1]&&d[t]<best+0.05){ tau=t; break; }
         if(tau<0) return 0;
       }
       const t2=tau*2;
       if(t2+3<=tMax&&d[tau]>0.05){ let m=t2,v=d[t2]; for(let j=t2-3;j<=t2+3;j++) if(d[j]<v){v=d[j];m=j;} if(v<0.06&&v<d[tau]*0.4) tau=m; }
-      let bt=tau;
+      this.ap=d[tau]; let bt=tau;
       if(tau>1&&tau<tMax){ const a=d[tau-1],b=d[tau],c=d[tau+1],den=a+c-2*b; if(den) bt=tau+(a-c)/(2*den); }
       return sr/bt;
     }
@@ -1762,7 +1762,7 @@ function stopMic(){
   mic.stream.getTracks().forEach(t=>t.stop()); try{ mic.src.disconnect(); }catch(e){}
   if(mic.node){ try{ mic.node.port.onmessage=null; mic.node.disconnect(); }catch(e){} mic.node=null; }
   if(mic.sink){ try{ mic.sink.disconnect(); }catch(e){} mic.sink=null; }
-  pitchQ.length=0; mic.on=false; mic.mode='none';
+  pitchQ.length=0; pfReset(); mic.on=false; mic.mode='none';
   ['micBtn','micBtn2'].forEach(id=>$(id).setAttribute('aria-pressed','false')); $('laneHint').hidden=false;
 }
 async function startMic(){
@@ -1781,12 +1781,12 @@ async function startMic(){
         mic.node.port.onmessage=e=>{ pitchQ.push(e.data); if(pitchQ.length>600) pitchQ.splice(0,pitchQ.length-600); };
         mic.sink=ctx.createGain(); mic.sink.gain.value=0;
         mic.src.connect(mic.node); mic.node.connect(mic.sink); mic.sink.connect(ctx.destination);
-        mic.mode='fast'; mic.delay=mic.inLat+0.03;
+        mic.mode='fast'; mic.delay=mic.inLat+0.03+PF_W; pfReset();
       }catch(e){ mic.node=null; }
     }
     if(!mic.node){
       mic.an=ctx.createAnalyser(); mic.an.fftSize=2048; mic.buf=new Float32Array(2048);
-      mic.src.connect(mic.an); mic.mode='basic'; mic.delay=1024/ctx.sampleRate+mic.inLat;
+      mic.src.connect(mic.an); mic.mode='basic'; mic.delay=1024/ctx.sampleRate+mic.inLat+PF_W; pfReset();
     }
     mic.on=true;
     ['micBtn','micBtn2'].forEach(id=>{ $(id).setAttribute('aria-pressed','true'); $(id).title=mic.mode==='fast'?'Mic on · fast pitch tracking (about 190 readings a second)':'Mic on · basic pitch tracking (this browser can’t run the fast tracker)'; }); $('laneHint').hidden=true;
@@ -1795,8 +1795,9 @@ async function startMic(){
 async function toggleMic(){ ensureAudio(); if(mic.on) stopMic(); else await startMic(); }
 function showMicError(t){ const h=$('laneHint'); h.hidden=false; h.innerHTML=esc(t); }
 
-const yd=new Float32Array(1024);
+const yd=new Float32Array(1024); let yinAp=1;
 function yin(buf,sr){
+  yinAp=1;
   const W=1024, tMin=Math.max(2,Math.floor(sr/1100)), tMax=Math.min(W-1,Math.floor(sr/60));
   for(let tau=1;tau<=tMax;tau++){ let s=0; for(let j=0;j<W;j++){ const x=buf[j]-buf[j+tau]; s+=x*x; } yd[tau]=s; }
   let runSum=0; yd[0]=1;
@@ -1806,14 +1807,14 @@ function yin(buf,sr){
   if(tau<0){
     /* no clear dip: take the first dip close to the best one, not the best itself (avoids an octave-low reading) */
     let best=1; for(let t=tMin;t<=tMax;t++) if(yd[t]<best) best=yd[t];
-    if(best>=0.25) return null;
+    if(best>=0.35) return null;
     for(let t=tMin+1;t<tMax;t++) if(yd[t]<=yd[t-1]&&yd[t]<=yd[t+1]&&yd[t]<best+0.05){ tau=t; break; }
     if(tau<0) return null;
   }
   /* octave-high check: if twice the period is far more periodic, we caught half a cycle */
   const t2=tau*2;
   if(t2+3<=tMax&&yd[tau]>0.05){ let m=t2,v=yd[t2]; for(let j=t2-3;j<=t2+3;j++) if(yd[j]<v){v=yd[j];m=j;} if(v<0.06&&v<yd[tau]*0.4) tau=m; }
-  let bt=tau;
+  yinAp=yd[tau]; let bt=tau;
   if(tau>1&&tau<tMax){ const a=yd[tau-1],b=yd[tau],c=yd[tau+1],den=a+c-2*b; if(den) bt=tau+(a-c)/(2*den); }
   return sr/bt;
 }
@@ -2052,7 +2053,17 @@ function readColors(){const cs=getComputedStyle(document.body||document.document
 function alpha(hex,a){ const m=/^#?([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i.exec(hex); if(!m) return hex; return `rgba(${parseInt(m[1],16)},${parseInt(m[2],16)},${parseInt(m[3],16)},${a})`; }
 const statusColor=s=>({ok:C.ok,near:C.warn,off:C.bad,miss:C.miss})[s];
 const trace=[]; const recent=[]; const hzHist=[];
-function viewRange(){
+/* The lane always shows madhya Sa (0) and tar Sa (1200), and the voice is drawn in the octave it is really in.
+   If you sing beyond what's shown, the lane grows to include it (until you pick another item or change Sa). */
+const viewExt={lo:0,hi:0};
+function resetViewExt(){ viewExt.lo=0; viewExt.hi=0; }
+function growView(c){
+  const [lo,hi]=viewRange();
+  if(c<lo+60) viewExt.lo=Math.max(-2400,Math.min(viewExt.lo,Math.floor((c-200)/100)*100));
+  if(c>hi-60) viewExt.hi=Math.min(3600,Math.max(viewExt.hi,Math.ceil((c+200)/100)*100));
+}
+function viewRange(){ const [lo,hi]=baseRange(); return [Math.min(lo,-200,viewExt.lo),Math.max(hi,1400,viewExt.hi)]; }
+function baseRange(){
   if(run&&run.kind==='guru') return [run.refView.lo,run.refView.hi];
   if(run&&run.kind==='alaap'||!run&&cur.al&&cur.al.alaap) return [-550,1750];
   if(run&&run.kind==='voice'&&run.vtype==='long') return [run.target-450,run.target+450];
@@ -2142,6 +2153,36 @@ function draw(h,V){
 }
 
 /* ============================== MAIN LOOP ============================== */
+/* Pitch clean-up, between the detector and everything else. Each reading is checked against the
+   readings within PF_W seconds on either side of it (so the display waits PF_W for the ones after it).
+   A reading is kept when enough of its neighbours agree with it, allowing for how fast a voice can
+   really move (glides, andolan, gamak). One-off jumps lasting under about 25 ms (a tanpura pluck leaking
+   into the mic, a consonant, an octave slip as a note starts) have almost no neighbours that agree and are
+   dropped; a real note, a kan swara or a fast taan note lasts longer and is kept. Weak, breathy readings
+   need closer agreement. Pitches far outside a singing range for this Sa are ignored. Dropped readings
+   leave gaps of a few milliseconds, which the lane bridges. */
+const PF_W=0.03, PF={buf:[],i:0};
+function pfReset(){ PF.buf.length=0; PF.i=0; }
+function pfVoiced(d){ const sa=saFreq(); return d[1]>Math.max(55,sa*0.42)&&d[1]<Math.min(1400,sa*5.7)&&d[2]>cfg.gate/1000; }
+function pfPush(d){
+  const sa=saFreq(); d=[d[0],d[1],d[2],d[3]==null?0:d[3],null];
+  if(pfVoiced(d)) d[4]=1200*Math.log2(d[1]/sa);
+  PF.buf.push(d);
+  while(PF.i<PF.buf.length&&d[0]-PF.buf[PF.i][0]>=PF_W){ pfDecide(PF.i); PF.i++; }
+  let drop=0; while(drop<PF.i&&PF.buf[PF.i][0]-PF.buf[drop][0]>PF_W+0.01) drop++;
+  if(drop){ PF.buf.splice(0,drop); PF.i-=drop; }
+}
+function pfFlush(){ while(PF.i<PF.buf.length){ pfDecide(PF.i); PF.i++; } }
+function pfDecide(i){
+  const B=PF.buf, d=B[i], t=d[0];
+  if(d[4]==null){ processDet(t,0,d[2]); return; }
+  const weak=d[3]>0.2, tol=weak?70:100;
+  let n=0, agree=0;
+  for(let j=i-1;j>=0&&t-B[j][0]<=PF_W;j--){ const x=B[j]; if(x[4]==null) continue; n++; if(Math.abs(x[4]-d[4])<=tol+4000*(t-x[0])) agree+=x[3]>0.2?0.5:1; }
+  for(let j=i+1;j<B.length&&B[j][0]-t<=PF_W;j++){ const x=B[j]; if(x[4]==null) continue; n++; if(Math.abs(x[4]-d[4])<=tol+4000*(x[0]-t)) agree+=x[3]>0.2?0.5:1; }
+  const need=weak?Math.max(3,Math.ceil(n*0.5)):Math.max(4,Math.min(5,Math.ceil(n*0.35)));
+  processDet(t,agree>=need?d[1]:0,d[2]);
+}
 let smooth=[], lastRaw=null, lastCents=null, lastLevel=0, lastDetAt=0;
 /* One pitch reading: t is the audio-clock time of the sound it measured. Scoring, the trace,
    the recording's pitch line and room checks all happen here, once per reading. */
@@ -2151,7 +2192,9 @@ function processDet(t,f,rms){
   if(room.until) roomSample(rms);
   const raw=(rms>cfg.gate/1000&&f>55&&f<1400)?f:null;
   let cents=null;
-  if(raw){ const c=octaveFix(1200*Math.log2(raw/saFreq()),t*1000); smooth.push(c); if(smooth.length>3) smooth.shift(); cents=median(smooth); hzHist.push({t:performance.now(),f:raw}); if(hzHist.length>500) hzHist.shift(); }
+  if(raw){ let hint=null;
+    if(run&&run.events&&run.ji!=null){ const ev=run.events; hint=[]; for(let k=Math.max(0,run.ji-1);k<Math.min(ev.length,run.ji+3);k++){ const e=ev[k]; if(h>=e.time-0.15&&h<e.time+e.dur) hint.push(tcOf(e)); } }
+    const c=octaveFix(1200*Math.log2(raw/saFreq()),t*1000,rms,hint); smooth.push(c); if(smooth.length>3) smooth.shift(); cents=median(smooth); hzHist.push({t:performance.now(),f:raw}); if(hzHist.length>500) hzHist.shift(); }
   else smooth=[];
   let target=null, gref=null, al=null;
   if(run&&run.kind==='guru') gref=guruSample(h,cents);
@@ -2181,10 +2224,13 @@ function processDet(t,f,rms){
   }
   if(cents!=null){
     let disp, ok=false;
-    if(gref){ disp=cents-1200*Math.round((cents-gref.c)/1200); ok=Math.abs(disp-gref.c)<=(run?run.cfg.tol:cfg.tol); }
-    else if(target){ const tc=tcOf(target); disp=cents-1200*Math.round((cents-tc)/1200); ok=Math.abs(disp-tc)<=(run?run.cfg.tol:cfg.tol)+(target.and?15:0); }
-    else disp=al&&al.disp!=null?al.disp:idleDisplay(cents);
-    trace.push({t:h,c:disp,ok:al?al.ok:ok,bad:al?al.bad:false});
+    /* drawn in the octave actually sung; green only when the swara is right in the right octave */
+    disp=cents;
+    if(gref){ let d=cents-gref.c; d-=1200*Math.round(d/1200); ok=Math.abs(d)<=(run?run.cfg.tol:cfg.tol); }
+    else if(target){ const tc=tcOf(target); ok=Math.abs(cents-tc)<=(run?run.cfg.tol:cfg.tol)+(target.and?15:0); }
+    else if(al) ok=al.ok&&(al.disp==null||Math.abs(cents-al.disp)<600);
+    growView(disp);
+    trace.push({t:h,c:disp,ok,bad:al?al.bad:false});
     if(rec.on&&rec.tt){ rec.tt.push(Math.round((t-rec.ctxStart)*1000)); rec.tc.push(Math.round(cents)); }
   }
   lastRaw=raw; lastCents=cents; lastDetAt=performance.now();
@@ -2193,12 +2239,12 @@ function loop(){
   requestAnimationFrame(loop);
   lastLevel=0;
   if(mic.on){
-    if(mic.node){ const q=pitchQ.splice(0,pitchQ.length); for(const d of q) processDet(d[0],d[1],d[2]); }
+    if(mic.node){ const q=pitchQ.splice(0,pitchQ.length); for(const d of q) pfPush(d); }
     else {
       mic.an.getFloatTimeDomainData(mic.buf); let rms=0;
       for(let i=0;i<mic.buf.length;i++) rms+=mic.buf[i]*mic.buf[i]; rms=Math.sqrt(rms/mic.buf.length);
       const f=rms>cfg.gate/1000?(yin(mic.buf,ctx.sampleRate)||0):0;
-      processDet(ctx.currentTime-1024/ctx.sampleRate,f,rms);
+      pfPush([ctx.currentTime-1024/ctx.sampleRate,f,rms,f?yinAp:1]);
     }
     $('lvl').style.width=Math.min(100,lastLevel*500)+'%';
   }
@@ -2233,14 +2279,19 @@ function loop(){
 /* Octave guard: a reading that lands almost exactly one octave away from the last one,
    with no silence in between, is almost always the detector (or the tanpura's kharaj
    string) and not the voice. Hold the previous octave unless the new one lasts 0.7 s. */
-const octF={prev:null,last:-1e9,since:0};
-function octaveFix(c,now){
-  if(octF.prev==null||now-octF.last>250){ octF.prev=c; octF.last=now; octF.since=0; return c; }
+const octF={prev:null,last:-1e9,since:0,seg:-1e9,lvl:0};
+function octaveFix(c,now,rms,hint){
+  /* a sudden rise in loudness is a new sound starting (usually the voice entering over the tanpura): its octave is believed */
+  if(rms!=null){ if(rms>octF.lvl*2.2&&rms>cfg.gate/1000*2) octF.seg=now; octF.lvl=octF.lvl?octF.lvl+(rms-octF.lvl)*0.06:rms; }
+  if(octF.prev==null||now-octF.last>250){ octF.prev=c; octF.last=now; octF.since=0; octF.seg=now; return c; }
   const k=Math.round((c-octF.prev)/1200);
   let out=c;
-  if(k!==0&&Math.abs(c-1200*k-octF.prev)<180){
+  /* in the first 100 ms of a phrase the octave isn't settled yet, so a jump is believed */
+  /* an octave leap the alankar actually asks for (Sa to tar Sa) is believed straight away */
+  const wanted=hint&&hint.some(tc=>Math.abs(c-tc)<180&&Math.abs(octF.prev-tc)>600);
+  if(k!==0&&Math.abs(c-1200*k-octF.prev)<180&&now-octF.seg>100&&!wanted){
     if(!octF.since) octF.since=now;
-    if(now-octF.since<700) out=c-1200*k; else octF.since=0;
+    if(now-octF.since<400) out=c-1200*k; else octF.since=0;
   } else octF.since=0;
   octF.prev=out; octF.last=now; return out;
 }
@@ -2261,25 +2312,6 @@ function roomSample(rms){
   $('roomMsg').textContent=g>=60?`Threshold set to ${g}. The mic picks up a lot of sound while you’re silent${tan.on?', probably the tanpura':''}, so soft singing may not register. ${tan.on?'Headphones, or choosing Speakers above, would help.':'Try a quieter spot or move closer to the mic.'}`:`Threshold set to ${g}. The line should stay still while you’re silent.`;
 }
 
-/* Outside a scored note: show the octave actually sung. Only shift by an octave
-   when the real pitch would fall off the lane, and then keep that shift (sticky),
-   so small wobbles never make the line jump between Sa and tar Sa. */
-let idleShift=0;
-function idleDisplay(c){
-  const [lo,hi]=viewRange(), m=60;
-  const fits=k=>{const d=c-1200*k; return d>=lo-m&&d<=hi+m;};
-  if(fits(idleShift)) return c-1200*idleShift;
-  if(fits(0)){ idleShift=0; return c; }
-  const prev=trace.length?trace[trace.length-1].c:0;
-  let best=null;
-  for(let k=Math.floor((c-hi-m)/1200);k<=Math.ceil((c-lo+m)/1200);k++){
-    if(!fits(k)) continue;
-    const d=Math.abs(c-1200*k-prev);
-    if(best===null||d<best.d) best={k,d};
-  }
-  if(best) idleShift=best.k; else idleShift=Math.round((c-(lo+hi)/2)/1200);
-  return c-1200*idleShift;
-}
 let roTick=0;
 function updateReadout(raw,cents,target){
   if(++roTick%3) return;
@@ -3267,6 +3299,7 @@ function selectAl(id){
   document.querySelectorAll('.alk').forEach(b=>b.classList.toggle('sel',b.dataset.id===id));
 }
 function refreshSelection(){
+  resetViewExt();
   const al=findAl(cfg.selected); cur.al=al; cur.seq=buildSeq(al,cfg); updateFavBtn();
   const isBd=!!al.bandish, isAl=!!al.alaap, isTn=!!al.taan, isVc=!!al.voice, isOr=!!al.orn;
   document.querySelector('.stage').classList.toggle('alaap-mode',isAl||isVc);
@@ -3323,7 +3356,7 @@ function refreshSelection(){
   if(!run){ renderNotation(cur.seq.events,false,cur.seq); $('results').hidden=true; }
   updateTempoNote();
 }
-function updateSaChip(){
+function updateSaChip(){ resetViewExt();
   const f=saFreq();
   $('saChip').innerHTML=`Sa <b>${NOTE_NAMES[cfg.saNote]}${cfg.saOct}${cfg.fine?` ${cfg.fine>0?'+':''}${cfg.fine}¢`:''}</b> · ${HARMONIUM[cfg.saNote]} · ${f.toFixed(1)} Hz`;
   $('fineVal').textContent=(cfg.fine>0?'+':'')+cfg.fine+'¢';
@@ -3504,16 +3537,16 @@ async function startReplay(id){
   if(it.abs){ const bb=it.bandishId&&bandishById(it.bandishId); const G=guruRef(it,(bb&&bb.guru&&bb.guru.recId===it.id&&bb.guru.saHz)||it.saHz||saFreq()); TC=G.ref.map(x=>x.c); }
   let lo,hi;
   if(events.length){ let mn=Infinity,mx=-Infinity; events.forEach(e=>{mn=Math.min(mn,e.semi);mx=Math.max(mx,e.semi);}); lo=(mn-2.5)*100; hi=(mx+2.5)*100; }
-  else { const s=TC.slice().sort((a,b)=>a-b); const q=p=>s[Math.floor((s.length-1)*p)]; lo=Math.min(-250,q(0.03)-250); hi=Math.max(1450,q(0.97)+250); }
-  /* fold octaves the same way the live lane does: toward the target inside a note, sticky otherwise */
-  const pts=[]; let ei=0, shift=0;
+  else { lo=-250; hi=1450; }
+  { const s=TC.filter(v=>v!=null).sort((a,b)=>a-b); if(s.length){ const q=p=>s[Math.floor((s.length-1)*p)]; lo=Math.max(-2400,Math.min(lo,-200,q(0.01)-200)); hi=Math.min(3600,Math.max(hi,1400,q(0.99)+200)); } }
+  /* drawn in the octave actually sung, like the live lane */
+  const pts=[]; let ei=0;
   for(let i=0;i<it.track.t.length;i++){
     const t=it.track.t[i]/1000, c=TC[i];
     while(ei<events.length&&events[ei].time+events[ei].dur<t) ei++;
     const e=events[ei]&&t>=events[ei].time?events[ei]:null;
     let disp, ok=false;
-    if(e){ const tc=e.semi*100; disp=c-1200*Math.round((c-tc)/1200); ok=Math.abs(disp-tc)<=tol; }
-    else { const fits=k=>{const d=c-1200*k; return d>=lo-60&&d<=hi+60;}; if(!fits(shift)) shift=fits(0)?0:Math.round((c-(lo+hi)/2)/1200); disp=c-1200*shift; }
+    disp=c; if(e){ const tc=e.semi*100; ok=Math.abs(c-tc)<=tol; }
     pts.push({t,c:disp,ok,raw:c});
   }
   const grid=(it.grid||[]).map(g=>({d:g[0],semi:g[1]}));
@@ -3801,7 +3834,7 @@ function init(){
   requestAnimationFrame(loop);
   /* read-only handle for troubleshooting in the browser console */
   window.riyazDebug={get micMode(){return mic.mode;},get trace(){return trace.length;},recordings:()=>recAll(),get runs(){return st.sessions.length;},get settings(){return Object.assign({},cfg);},
-    get run(){return run;},get seq(){return cur.seq;},get lastSession(){return st.sessions[st.sessions.length-1];},get bandish(){return st.bandish;},latency:()=>outLat()+mic.inLat+cfg.sync/1000,feed:a=>a.forEach(d=>processDet(d[0],d[1],d[2]))};
+    get run(){return run;},get seq(){return cur.seq;},get lastSession(){return st.sessions[st.sessions.length-1];},get bandish(){return st.bandish;},latency:()=>outLat()+mic.inLat+cfg.sync/1000,feed:a=>a.forEach(d=>processDet(d[0],d[1],d[2])),feedRaw:a=>{ a.forEach(d=>pfPush(d)); pfFlush(); },get traceArr(){return trace.map(p=>[p.t,p.c]);}};
 }
 init();
 })();
